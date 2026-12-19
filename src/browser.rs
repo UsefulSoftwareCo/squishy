@@ -2053,6 +2053,9 @@ fn chromium_command(chrome: &Path, profile_dir: &Path, headed: bool, env: &Launc
         "--no-default-browser-check",
         "--disable-background-networking",
         "--disable-sync",
+        // Disable Chrome DICE AccountReconcilor so stock Chromium/Chrome never calls
+        // accounts.google.com/Logout when synced Google cookies have no browser token.
+        "--allow-browser-signin=false",
         "--disable-blink-features=AutomationControlled",
         "--password-store=basic",
         "--window-size=1280,840",
@@ -4072,6 +4075,27 @@ mod linux_launch_tests {
             assert_eq!(args.contains(&"--headless=new"), !headed);
             assert!(args.contains(&"--use-mock-keychain"));
             assert!(!args.iter().any(|arg| arg.contains("DeviceBoundSessions")));
+        }
+    }
+
+    #[test]
+    fn agent_browsers_disable_chrome_signin_reconciliation() {
+        for headed in [false, true] {
+            let cmd = chromium_command(
+                Path::new("chrome"),
+                Path::new("/profile"),
+                headed,
+                &LaunchEnv::default(),
+            );
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            assert!(
+                args.contains(&"--allow-browser-signin=false"),
+                "headed={headed}: {args:?}"
+            );
         }
     }
 
