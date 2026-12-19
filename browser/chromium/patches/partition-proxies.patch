@@ -1,0 +1,175 @@
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -23,6 +23,7 @@
+ #include "base/metrics/field_trial_params.h"
+ #include "base/notreached.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/string_view_util.h"
+@@ -91,6 +92,9 @@
+ #include "net/disk_cache/buildflags.h"
+ #include "net/http/http_auth_preferences.h"
+ #include "net/http/http_util.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "net/net_buildflags.h"
+ #include "net/ssl/client_cert_store.h"
+ #include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
+@@ -1472,7 +1476,50 @@
+     network_context_params->hsts_policy_bypass_list.push_back(*string_value);
+   }
+ 
+-  proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
++  constexpr char kExecutorProxies[] = "executor-partition-proxies";
++  if (command_line->HasSwitch(kExecutorProxies) &&
++      executor::IsContextPartitionRelativePath(relative_partition_path)) {
++    // Immutable for the lifetime of the browser, including network restarts.
++    const auto key = relative_partition_path.BaseName().AsUTF8Unsafe();
++    const auto table = command_line->GetSwitchValueASCII(kExecutorProxies);
++    // TCP port zero cannot have a listening socket. Keep an explicit proxy
++    // even for invalid mappings so there is no system or DIRECT fallback.
++    unsigned port = 0;
++    for (auto entry : base::SplitStringPiece(table, ",", base::KEEP_WHITESPACE,
++                                             base::SPLIT_WANT_NONEMPTY)) {
++      auto pair = base::SplitStringOnce(entry, ':');
++      if (pair && pair->first == key) {
++        if (port != 0 || !base::StringToUint(pair->second, &port) ||
++            port <= 1023 || port > 65535) {
++          port = 0;
++          break;
++        }
++      }
++    }
++    net::ProxyConfig config;
++    config.proxy_rules().ParseFromString("http://127.0.0.1:" +
++                                         base::NumberToString(port));
++    config.proxy_rules().bypass_rules.ParseFromString("<-loopback>");
++    constexpr auto annotation = net::DefineNetworkTrafficAnnotation(
++        "executor_partition_proxy", R"(
++          semantics {
++            sender: "Executor Browse"
++            description: "Routes a managed browser partition through its local proxy."
++            trigger: "A managed website makes a network request."
++            data: "HTTPS tunnel destination."
++            destination: LOCAL
++          }
++          policy {
++            cookies_allowed: NO
++            setting: "Enabled only by the executor-partition-proxies switch."
++            policy_exception_justification: "Managed browser command line only."
++          })");
++    network_context_params->initial_proxy_config =
++        net::ProxyConfigWithAnnotation(std::move(config), annotation);
++    network_context_params->proxy_config_client_receiver.reset();
++  } else {
++    proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
++  }
+ 
+   network_context_params->enable_certificate_reporting = true;
+ 
+diff --git a/third_party/blink/public/devtools_protocol/domains/Storage.pdl b/third_party/blink/public/devtools_protocol/domains/Storage.pdl
+--- a/third_party/blink/public/devtools_protocol/domains/Storage.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Storage.pdl
+@@ -144,6 +144,16 @@
+       # Browser context to use when called on the browser endpoint.
+       optional Browser.BrowserContextID browserContextId
+ 
++  # Snapshot a quiescent first-party bucket in a managed Browse partition.
++  command checkpointExecutorBucket
++    parameters
++      string contextId
++      string origin
++    returns
++      string checkpointId
++      string identifier
++      boolean populated
++
+   # Returns usage and quota in bytes.
+   command getUsageAndQuota
+     parameters
+diff --git a/content/browser/devtools/protocol_config.json b/content/browser/devtools/protocol_config.json
+--- a/content/browser/devtools/protocol_config.json
++++ b/content/browser/devtools/protocol_config.json
+@@ -193,7 +193,7 @@
+             {
+                 "domain": "Storage",
+                 "exclude": ["runBounceTrackingMitigations", "getPrivateVerificationTokens", "getPrivateVerificationTokensIssuerConfigs", "clearPrivateVerificationTokens", "deletePrivateVerificationToken", "setPrivateVerificationTokensTracking"],
+-                "async": ["getUsageAndQuota", "clearDataForOrigin", "clearDataForStorageKey", "getCookies", "setCookies", "clearCookies", "overrideQuotaForOrigin", "getTrustTokens", "clearTrustTokens", "getStorageBucketList"]
++                "async": ["checkpointExecutorBucket", "getUsageAndQuota", "clearDataForOrigin", "clearDataForStorageKey", "getCookies", "setCookies", "clearCookies", "overrideQuotaForOrigin", "getTrustTokens", "clearTrustTokens", "getStorageBucketList"]
+             },
+             {
+                 "domain": "SystemInfo",
+diff --git a/content/browser/devtools/protocol/storage_handler.h b/content/browser/devtools/protocol/storage_handler.h
+--- a/content/browser/devtools/protocol/storage_handler.h
++++ b/content/browser/devtools/protocol/storage_handler.h
+@@ -65,6 +65,10 @@
+       const std::string& storage_key,
+       const std::string& storage_types,
+       std::unique_ptr<ClearDataForStorageKeyCallback> callback) override;
++  void CheckpointExecutorBucket(
++      const String& context_id,
++      const String& origin,
++      std::unique_ptr<CheckpointExecutorBucketCallback> callback) override;
+   void GetUsageAndQuota(
+       const String& origin,
+       std::unique_ptr<GetUsageAndQuotaCallback> callback) override;
+diff --git a/content/browser/devtools/protocol/storage_handler.cc b/content/browser/devtools/protocol/storage_handler.cc
+--- a/content/browser/devtools/protocol/storage_handler.cc
++++ b/content/browser/devtools/protocol/storage_handler.cc
+@@ -16,6 +16,10 @@
+ 
+ #include "base/barrier_closure.h"
+ #include "base/check_deref.h"
++#include "base/command_line.h"
++#include "base/uuid.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "storage/common/database/database_identifier.h"
+ #include "base/functional/bind.h"
+ #include "base/notreached.h"
+ #include "base/scoped_observation.h"
+@@ -665,6 +669,41 @@
+                      std::move(callback)));
+ }
+ 
++void StorageHandler::CheckpointExecutorBucket(
++    const String& context_id,
++    const String& origin_string,
++    std::unique_ptr<CheckpointExecutorBucketCallback> callback) {
++  const url::Origin origin = url::Origin::Create(GURL(origin_string));
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "executor-partition-proxies") ||
++      !storage_partition_ ||
++      storage_partition_->GetConfig().partition_domain() != "executor-context" ||
++      storage_partition_->GetConfig().partition_name() != context_id ||
++      origin.scheme() != "https" || origin.Serialize() != origin_string) {
++    return callback->sendFailure(Response::InvalidParams("Invalid partition"));
++  }
++  const auto checkpoint_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  const auto path = storage_partition_->GetPath()
++                        .AppendASCII("ExecutorCheckpoints")
++                        .AppendASCII("IndexedDB")
++                        .AppendASCII(checkpoint_id);
++  using Status = storage::mojom::IndexedDBSnapshotStatus;
++  storage_partition_->GetIndexedDBControl().SnapshotBucketFiles(
++      blink::StorageKey::CreateFirstParty(origin), path, /*force_close=*/false,
++      base::BindOnce(
++          [](std::unique_ptr<CheckpointExecutorBucketCallback> reply,
++             std::string id, std::string identifier, Status status) {
++            if (status != Status::kOk && status != Status::kNoData) {
++              return reply->sendFailure(
++                  Response::ServerError(status == Status::kBusy ? "Bucket is busy"
++                                                               : "Snapshot failed"));
++            }
++            reply->sendSuccess(id, identifier, status == Status::kOk);
++          },
++          std::move(callback), checkpoint_id,
++          storage::GetIdentifierFromOrigin(origin)));
++}
++
+ void StorageHandler::GetUsageAndQuota(
+     const String& origin_string,
+     std::unique_ptr<GetUsageAndQuotaCallback> callback) {

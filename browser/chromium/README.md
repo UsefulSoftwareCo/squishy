@@ -12,7 +12,7 @@ the application version separately.
 ## Repository layout
 
 - `chromium_version.txt`: the Chromium version the stack applies to.
-- `series` lists 88 patches, applied in order with `patch -p1 -F0`.
+- `series` lists the patches, applied in order with `patch -p1 -F0`.
 - `patches/`: the patches. `squishy-shell.patch` and `squishy-sync.patch`
   hold only the hooks into Chromium's own files.
 - `src/`: Executor Browse's native sources, as plain files at their Chromium
@@ -56,6 +56,25 @@ the application version separately.
 To change native code, edit `src/` and rebuild. To change a hook,
 edit the patch, then rerun `tools/apply-and-verify.sh <vanilla> --dry-run`:
 every patch must still apply at `-F0`.
+
+## Per-partition proxies and checkpoints
+
+Pass `--executor-partition-proxies=0123456789AB:8101,ABCDEF012345:8102` to pin
+each context partition's directory basename to a loopback HTTP proxy port.
+Supply one mapping per active partition. Missing, duplicate or invalid port
+mappings block network access for the affected partition. Other partitions
+continue to use their own proxies.
+The default partition and browser services keep their normal proxy settings.
+
+With this switch enabled, call `Storage.checkpointExecutorBucket` on a page
+target with its `contextId` and an exact HTTPS `origin`. The browser generates
+a fresh `checkpointId` and snapshots the first-party IndexedDB bucket under
+`ExecutorCheckpoints/IndexedDB/<checkpointId>` in that partition. It returns
+`checkpointId`, `identifier` and `populated` and rejects busy buckets without forcing them closed.
+
+Run `CHROME=/path/to/browser node browser/chromium/tools/e2e-partition-proxies.mjs`
+against a packaged build to check proxy isolation, invalid mappings, and
+checkpoint validation in a temporary profile.
 
 ## Source and patch origins
 
